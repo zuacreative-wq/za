@@ -1,0 +1,13 @@
+#!/bin/sh
+# Minimal POSIX Gradle wrapper launcher for INFIN8 Terminal Hub.
+# Note: gradle-wrapper.jar is binary and must be generated once via `gradle wrapper --gradle-version 8.9`
+# or provisioned in GitHub Actions via gradle/actions/setup-gradle.
+set -eu
+APP_HOME="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+CLASSPATH="$APP_HOME/gradle/wrapper/gradle-wrapper.jar"
+if [ ! -f "$CLASSPATH" ]; then
+  echo "error: gradle/wrapper/gradle-wrapper.jar is missing." >&2
+  echo "run 'gradle wrapper --gradle-version 8.9' or use the GitHub Actions workflow." >&2
+  exit 1
+fi
+exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Xmx2048m -Dorg.gradle.appname=gradlew -classpath "$CLASSPATH" org.gradle.wrapper.GradleWrapperMain "$@"

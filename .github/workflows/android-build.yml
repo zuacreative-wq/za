@@ -1,0 +1,394 @@
+name: Build INFIN8 Terminal Hub APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Locate Android Gradle project root
+        id: locate
+        run: |
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "android-project/settings.gradle.kts" ]; then
+            echo "project_dir=android-project" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not locate settings.gradle.kts in repository."
+            exit 1
+          fi
+
+      - name: Verify bundled ARM64 proot binaries, checksums, and licenses
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          cd app/src/main/jniLibs/arm64-v8a
+          sha256sum -c PROOT_CHECKSUMS.sha256
+          for lib in libproot.so libproot-loader.so libandroid-shmem.so libtalloc.so; do
+            echo "=== $lib ==="
+            file "$lib"
+            if ! file "$lib" | grep -q "ARM aarch64"; then
+              echo "::error::$lib is not an ARM aarch64 ELF binary!"
+              exit 1
+            fi
+            readelf -l "$lib" | awk '/LOAD/{getline n; print $0 " | " n}'
+            ALIGNS=$(readelf -l "$lib" | awk '/LOAD/{getline; print $NF}')
+            if [ -z "$ALIGNS" ]; then
+              echo "::error::$lib has no readable PT_LOAD segments!"
+              exit 1
+            fi
+            for align in $ALIGNS; do
+              if ! (( align >= 16384 && align % 16384 == 0 )); then
+                echo "::error::$lib has a non-16KB aligned PT_LOAD segment ($align)!"
+                exit 1
+              fi
+            done
+          done
+          cd - > /dev/null
+          for lic in GPL-2.0.txt GPL-3.0.txt BSD-3-Clause-libandroid-shmem.txt; do
+            test -s "app/src/main/assets/licenses/$lic" || { echo "::error::Missing license asset $lic"; exit 1; }
+          done
+
+      - name: Check optional release signing secrets
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.INFIN8_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.INFIN8_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.INFIN8_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.INFIN8_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+            echo "All release signing secrets present; signed release APK will be built."
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; building verified debug APK only."
+          fi
+
+      - name: Detect AGP version and compatible Gradle version
+        id: detect_agp
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          candidates = [
+              "build.gradle.kts",
+              "build.gradle",
+              "settings.gradle.kts",
+              "settings.gradle",
+              "app/build.gradle.kts",
+              "app/build.gradle",
+              "gradle/libs.versions.toml",
+          ]
+
+          patterns = [
+              re.compile(r'com\.android\.(?:application|library)["\']?\s*\)?\s*version\s*\(?\s*["\']([0-9]+\.[0-9]+(?:\.[0-9]+)?)["\']'),
+              re.compile(r'com\.android\.tools\.build:gradle:([0-9]+\.[0-9]+(?:\.[0-9]+)?)'),
+              re.compile(r'^\s*(?:agp|androidGradlePlugin)\s*=\s*["\']([0-9]+\.[0-9]+(?:\.[0-9]+)?)["\']', re.MULTILINE),
+          ]
+
+          detected = None
+          source_file = None
+          for path in candidates:
+              if not os.path.isfile(path):
+                  continue
+              text = open(path, encoding="utf-8", errors="ignore").read()
+              for pat in patterns:
+                  m = pat.search(text)
+                  if m:
+                      detected = m.group(1)
+                      source_file = path
+                      break
+              if detected:
+                  break
+
+          if not detected:
+              print("::error::Could not detect Android Gradle Plugin (AGP) version in project Gradle files.")
+              sys.exit(1)
+
+          parts = detected.split(".")
+          major_minor = f"{parts[0]}.{parts[1]}"
+
+          # Official minimum Gradle versions per AGP release notes (developer.android.com)
+          agp_to_gradle = {
+              "8.13": "8.13",
+              "8.12": "8.13",
+              "8.11": "8.13",
+              "8.10": "8.11.1",
+              "8.9": "8.11.1",
+              "8.8": "8.10.2",
+              "8.7": "8.9",
+              "8.6": "8.7",
+              "8.5": "8.7",
+              "8.4": "8.6",
+              "8.3": "8.4",
+              "8.2": "8.2",
+              "8.1": "8.0",
+              "8.0": "8.0",
+          }
+
+          gradle_version = agp_to_gradle.get(major_minor)
+          if not gradle_version:
+              print(f"::error::Unsupported or unmapped AGP version '{detected}' (from {source_file}). Update agp_to_gradle map.")
+              sys.exit(1)
+
+          print(f"Detected AGP {detected} in {source_file} -> requiring Gradle {gradle_version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"agp_version={detected}\n")
+              out.write(f"gradle_version={gradle_version}\n")
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Accept Android SDK licenses and install required packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER" || { echo "::error::sdkmanager not found at $SDKMANAGER"; exit 1; }
+
+          # Avoid `yes | sdkmanager --licenses` which triggers SIGPIPE (141) under pipefail.
+          LICENSE_INPUT="$(mktemp)"
+          trap 'rm -f "$LICENSE_INPUT"' EXIT
+          for _ in $(seq 1 200); do
+            printf 'y\n' >> "$LICENSE_INPUT"
+          done
+          "$SDKMANAGER" --licenses < "$LICENSE_INPUT" > /dev/null
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+          # Verify every required Android SDK component is installed and usable.
+          test -x "$SDK_ROOT/platform-tools/adb" || { echo "::error::Missing platform-tools/adb"; exit 1; }
+          test -d "$SDK_ROOT/platforms/android-35" || { echo "::error::Missing platforms/android-35"; exit 1; }
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt2" || { echo "::error::Missing build-tools/35.0.0/aapt2"; exit 1; }
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner" || { echo "::error::Missing build-tools/35.0.0/apksigner"; exit 1; }
+          test -d "$SDK_ROOT/ndk/27.2.12479018" || { echo "::error::Missing ndk/27.2.12479018"; exit 1; }
+          test -d "$SDK_ROOT/cmake/3.22.1" || { echo "::error::Missing cmake/3.22.1"; exit 1; }
+          echo "Verified Android SDK licenses and all required SDK/NDK/CMake packages."
+
+      - name: Set up compatible Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.detect_agp.outputs.gradle_version }}
+
+      - name: Verify Gradle and AGP compatibility
+        id: verify_gradle
+        shell: bash
+        env:
+          AGP_VERSION: ${{ steps.detect_agp.outputs.agp_version }}
+          REQUIRED_GRADLE: ${{ steps.detect_agp.outputs.gradle_version }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          ACTUAL_GRADLE=$(gradle --version | awk '/^Gradle /{print $2; exit}')
+          echo "AGP version: $AGP_VERSION"
+          echo "Minimum required Gradle: $REQUIRED_GRADLE"
+          echo "Installed Gradle: $ACTUAL_GRADLE"
+
+          python3 - "$ACTUAL_GRADLE" "$REQUIRED_GRADLE" <<'PY'
+          import os, re, sys
+
+          def parse_ver(v):
+              nums = [int(x) for x in re.findall(r'[0-9]+', v)]
+              while len(nums) < 3:
+                  nums.append(0)
+              return tuple(nums[:3])
+
+          actual_s, req_s = sys.argv[1], sys.argv[2]
+          if not actual_s:
+              print("::error::Could not determine installed Gradle version.")
+              sys.exit(1)
+          if parse_ver(actual_s) < parse_ver(req_s):
+              print(f"::error::Installed Gradle {actual_s} is older than required Gradle {req_s} for AGP.")
+              sys.exit(1)
+
+          use_wrapper = False
+          props = "gradle/wrapper/gradle-wrapper.properties"
+          if os.path.isfile("gradle/wrapper/gradle-wrapper.jar") and os.path.isfile(props):
+              text = open(props, encoding="utf-8", errors="ignore").read()
+              m = re.search(r'gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:bin|all)\.zip', text)
+              if m and parse_ver(m.group(1)) >= parse_ver(req_s):
+                  use_wrapper = True
+                  print(f"Wrapper Gradle {m.group(1)} satisfies >= {req_s}; using ./gradlew.")
+              elif m:
+                  print(f"Wrapper Gradle {m.group(1)} is older than required {req_s}; using setup-gradle binary ({actual_s}).")
+          else:
+              print(f"gradle-wrapper.jar absent; using setup-gradle binary ({actual_s}).")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"use_wrapper={'true' if use_wrapper else 'false'}\n")
+          PY
+
+      - name: Build Debug APK
+        shell: bash
+        env:
+          USE_WRAPPER: ${{ steps.verify_gradle.outputs.use_wrapper }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          if [ "$USE_WRAPPER" = "true" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.signing.outputs.has_signing == 'true'
+        shell: bash
+        env:
+          USE_WRAPPER: ${{ steps.verify_gradle.outputs.use_wrapper }}
+          INFIN8_KEYSTORE_BASE64: ${{ secrets.INFIN8_KEYSTORE_BASE64 }}
+          INFIN8_KEYSTORE_PASSWORD: ${{ secrets.INFIN8_KEYSTORE_PASSWORD }}
+          INFIN8_KEY_ALIAS: ${{ secrets.INFIN8_KEY_ALIAS }}
+          INFIN8_KEY_PASSWORD: ${{ secrets.INFIN8_KEY_PASSWORD }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="/tmp/infin8-release.jks"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          printf '%s' "$INFIN8_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE" || { echo "::error::Decoded release keystore is empty!"; exit 1; }
+          export INFIN8_KEYSTORE_PATH="$KEYSTORE_FILE"
+          if [ "$USE_WRAPPER" = "true" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            gradle assembleRelease --no-daemon --stacktrace
+          fi
+
+      - name: Verify APK(s), Integrity, Signatures, ARM64 Alignment, and Checksums
+        env:
+          HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          AAPT2="$SDK_ROOT/build-tools/35.0.0/aapt2"
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+
+          verify_apk() {
+            local APK="$1"
+            local LABEL="$2"
+            echo "========================================"
+            echo "Verifying $LABEL APK: $APK"
+            echo "========================================"
+
+            if [ -z "$APK" ] || [ ! -s "$APK" ]; then
+              echo "::error::$LABEL APK missing or empty: $APK"
+              exit 1
+            fi
+            ls -lh "$APK"
+
+            echo "--- Archive integrity check (unzip -t) ---"
+            unzip -t "$APK" > /dev/null
+            echo "Archive integrity: OK"
+
+            echo "--- Badging & Package ID check (aapt2) ---"
+            BADGING=$("$AAPT2" dump badging "$APK")
+            echo "$BADGING" | head -n 6
+            if ! echo "$BADGING" | grep -q "package: name='com.infin8.termux'"; then
+              echo "::error::$LABEL APK package ID mismatch! Expected com.infin8.termux"
+              exit 1
+            fi
+
+            echo "--- Required ARM64 native libraries & licenses ---"
+            CONTENTS=$(unzip -l "$APK")
+            for entry in \
+              "lib/arm64-v8a/libinfin8_pty.so" \
+              "lib/arm64-v8a/libproot.so" \
+              "lib/arm64-v8a/libproot-loader.so" \
+              "lib/arm64-v8a/libandroid-shmem.so" \
+              "lib/arm64-v8a/libtalloc.so" \
+              "assets/licenses/GPL-2.0.txt" \
+              "assets/licenses/GPL-3.0.txt" \
+              "assets/licenses/BSD-3-Clause-libandroid-shmem.txt"; do
+              if ! echo "$CONTENTS" | grep -q "$entry"; then
+                echo "::error::Missing required $LABEL APK entry: $entry"
+                exit 1
+              fi
+            done
+
+            echo "--- ELF architecture & 16 KB (0x4000) alignment check ---"
+            local TMP_SO_DIR
+            TMP_SO_DIR=$(mktemp -d)
+            unzip -qo "$APK" "lib/arm64-v8a/*.so" -d "$TMP_SO_DIR"
+            for so in "$TMP_SO_DIR"/lib/arm64-v8a/*.so; do
+              echo "Checking $(basename "$so")"
+              if ! file "$so" | grep -q "ARM aarch64"; then
+                rm -rf "$TMP_SO_DIR"
+                echo "::error::$(basename "$so") is not an ARM aarch64 ELF binary!"
+                exit 1
+              fi
+              local ALIGNS
+              ALIGNS=$(readelf -l "$so" | awk '/LOAD/{getline; print $NF}')
+              if [ -z "$ALIGNS" ]; then
+                rm -rf "$TMP_SO_DIR"
+                echo "::error::$(basename "$so") has no readable PT_LOAD segments!"
+                exit 1
+              fi
+              for align in $ALIGNS; do
+                if ! (( align >= 16384 && align % 16384 == 0 )); then
+                  rm -rf "$TMP_SO_DIR"
+                  echo "::error::$(basename "$so") has a non-16KB aligned PT_LOAD segment ($align)!"
+                  exit 1
+                fi
+              done
+            done
+            rm -rf "$TMP_SO_DIR"
+
+            echo "--- Signature verification (apksigner) ---"
+            "$APKSIGNER" verify --verbose --print-certs "$APK" | head -n 20
+
+            echo "--- Generating SHA-256 checksum file ---"
+            sha256sum "$APK" | tee "${APK}.sha256"
+            echo "Verified $LABEL APK successfully."
+          }
+
+          DEBUG_APK=$(find . -type f -path "*/outputs/apk/debug/*.apk" | head -n 1)
+          verify_apk "$DEBUG_APK" "debug"
+
+          if [ "$HAS_SIGNING" = "true" ]; then
+            RELEASE_APK=$(find . -type f -path "*/outputs/apk/release/*.apk" | head -n 1)
+            verify_apk "$RELEASE_APK" "release"
+          fi
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: infin8-terminal-hub-arm64-debug
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/**/outputs/apk/debug/*.apk
+            ${{ steps.locate.outputs.project_dir }}/**/outputs/apk/debug/*.apk.sha256
+          if-no-files-found: error
+
+      - name: Upload Signed Release APK Artifact
+        if: steps.signing.outputs.has_signing == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: infin8-terminal-hub-arm64-release
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/**/outputs/apk/release/*.apk
+            ${{ steps.locate.outputs.project_dir }}/**/outputs/apk/release/*.apk.sha256
+          if-no-files-found: error

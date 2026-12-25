@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.INFIN8TerminalHub" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#060708</item>
+        <item name="android:statusBarColor">#060708</item>
+        <item name="android:navigationBarColor">#060708</item>
+    </style>
+</resources>

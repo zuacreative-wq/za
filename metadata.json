@@ -1,0 +1,8 @@
+{
+  "name": "Remix INFIN8 Terminal Hub",
+  "description": "ARM64 Android terminal project (com.infin8.termux) with Termux-compatible shell resolver, native PTY JNI bridge, GitHub Actions APK pipeline, and interactive preview workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

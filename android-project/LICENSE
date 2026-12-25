@@ -1,0 +1,8 @@
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+INFIN8 Terminal Hub incorporates architecture compatible with the upstream
+Termux project and is distributed under the GNU General Public License v3.0
+to remain compatible with upstream Termux packages and bootstrap licensing.
+
+Full license text: https://www.gnu.org/licenses/gpl-3.0.txt
